@@ -4,8 +4,12 @@ FROM python:3.11-slim
 # Set the working directory in the container
 WORKDIR /code
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y libgl1-mesa-glx libglib2.0-0 poppler-utils
+# Install system dependencies (libgl1 replaces obsolete libgl1-mesa-glx on Debian Trixie+)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgl1 \
+    libglib2.0-0 \
+    poppler-utils \
+    && rm -rf /var/lib/apt/lists/*
 
 # Copy requirements first for caching
 COPY ./requirements.txt /code/requirements.txt
