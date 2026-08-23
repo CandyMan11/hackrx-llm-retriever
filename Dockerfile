@@ -19,6 +19,7 @@ RUN python download_models.py
 
 # Now, copy the rest of your application code
 COPY ./main.py /code/main.py
+COPY ./static /code/static
 
 # Set environment variables for Hugging Face Spaces
 ENV PORT=7860

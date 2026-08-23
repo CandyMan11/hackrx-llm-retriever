@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PolicyPilot — Insurance Policy Q&A</title>
+  <style>
+    :root {
+      --bg: #0c0e12;
+      --surface: #141820;
+      --border: #252b38;
+      --text: #e8eaed;
+      --muted: #8b9298;
+      --accent: #3d8bfd;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; padding: 1.5rem 1.25rem 2rem; }
+    header h1 { font-size: 1.35rem; font-weight: 600; }
+    header p { color: var(--muted); font-size: 0.88rem; margin-top: 0.35rem; line-height: 1.5; }
+    .card {
+      margin-top: 1.25rem;
+      padding: 1.25rem;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 0.35rem; }
+    input, textarea {
+      width: 100%;
+      padding: 0.7rem 0.85rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 0.9rem;
+      font-family: inherit;
+    }
+    input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+    textarea { min-height: 120px; resize: vertical; }
+    .field { margin-bottom: 1rem; }
+    .samples { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.5rem; }
+    .samples button {
+      font-size: 0.72rem;
+      padding: 0.3rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .samples button:hover { border-color: var(--accent); color: var(--accent); }
+    .actions { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
+    button.primary {
+      padding: 0.7rem 1.25rem;
+      border-radius: 8px;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button.primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary {
+      padding: 0.7rem 1rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    #status { margin-top: 1rem; font-size: 0.85rem; color: var(--warn); min-height: 1.2rem; }
+    #results { margin-top: 1.25rem; display: flex; flex-direction: column; gap: 0.75rem; }
+    .qa {
+      padding: 1rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .qa .q { font-size: 0.8rem; color: var(--accent); margin-bottom: 0.5rem; }
+    .qa .a { font-size: 0.92rem; line-height: 1.55; color: var(--text); white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>PolicyPilot</h1>
+      <p>HackRx 6.0 · Upload a policy PDF URL and ask questions — answers grounded in document context only.</p>
+    </header>
+
+    <div class="card">
+      <div class="field">
+        <label for="pdf">Policy PDF URL</label>
+        <input id="pdf" type="url" placeholder="https://…/policy.pdf" />
+        <div class="samples">
+          <button type="button" data-url="https://raw.githubusercontent.com/shwetgaur/hackrx-llm-retriever/main/docs/HDFHLIP23024V072223.pdf">HDFC sample</button>
+          <button type="button" data-url="https://raw.githubusercontent.com/shwetgaur/hackrx-llm-retriever/main/docs/ICIHLIP22012V012223.pdf">ICICI sample</button>
+          <button type="button" data-url="https://raw.githubusercontent.com/shwetgaur/hackrx-llm-retriever/main/docs/BAJHLIP23020V012223.pdf">Bajaj sample</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="questions">Questions (one per line)</label>
+        <textarea id="questions" placeholder="46M, knee surgery, Pune, 3-month policy — is it covered?&#10;What is the waiting period for pre-existing diseases?"></textarea>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="primary" id="run">Analyze policy</button>
+        <button type="button" class="secondary" id="clear">Clear</button>
+      </div>
+      <div id="status"></div>
+    </div>
+
+    <div id="results"></div>
+  </div>
+
+  <script>
+    const pdf = document.getElementById("pdf");
+    const questions = document.getElementById("questions");
+    const runBtn = document.getElementById("run");
+    const clearBtn = document.getElementById("clear");
+    const status = document.getElementById("status");
+    const results = document.getElementById("results");
+
+    document.querySelectorAll(".samples button").forEach((btn) => {
+      btn.addEventListener("click", () => { pdf.value = btn.dataset.url; });
+    });
+
+    clearBtn.addEventListener("click", () => {
+      results.innerHTML = "";
+      status.textContent = "";
+    });
+
+    runBtn.addEventListener("click", async () => {
+      const doc = pdf.value.trim();
+      const qs = questions.value.split("\n").map(q => q.trim()).filter(Boolean);
+      if (!doc || !qs.length) {
+        status.textContent = "Enter a PDF URL and at least one question.";
+        return;
+      }
+
+      runBtn.disabled = true;
+      status.textContent = "Processing document — this may take 20–40 seconds…";
+      results.innerHTML = "";
+
+      try {
+        const res = await fetch("/api/v1/hackrx/ui-run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ documents: doc, questions: qs }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `Request failed (${res.status})`);
+        }
+        const data = await res.json();
+        status.textContent = `Done — ${data.answers.length} answer(s)`;
+        data.answers.forEach((ans, i) => {
+          const el = document.createElement("div");
+          el.className = "qa";
+          el.innerHTML = `<div class="q">Q${i + 1}: ${qs[i]}</div><div class="a">${ans}</div>`;
+          results.appendChild(el);
+        });
+      } catch (e) {
+        status.textContent = e.message || "Something went wrong.";
+      }
+      runBtn.disabled = false;
+    });
+  </script>
+</body>
+</html>

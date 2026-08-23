@@ -1,6 +1,8 @@
-# HackRx 6.0: Intelligent Query-Retrieval System
+# HackRx 6.0: PolicyPilot — Insurance Policy Q&A
 
-This project is an advanced Retrieval-Augmented Generation (RAG) system built for the Bajaj Finserv HackRx 6.0 hackathon. It answers natural language queries about multiple, complex insurance policy documents, providing decisions and justifications backed by specific clauses from the source texts.
+RAG system for HackRx 6.0: answer natural-language questions about insurance policy PDFs, grounded in document context only.
+
+**Live UI:** Open `/` on your deployed instance (Hugging Face Space or local).
 
 ## Key Features
 - **Multi-Document Ingestion**: Handles multiple, large unstructured documents (PDFs) simultaneously.

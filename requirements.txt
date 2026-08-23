@@ -1,6 +1,7 @@
 langchain
 langchain_community
 langchain_google_genai
+langchain_huggingface
 langchainhub
 langchain_openai
 fastapi
@@ -8,6 +9,7 @@ uvicorn
 python-dotenv
 unstructured[pdf]
 pypdf
+pymupdf
 sentence-transformers
 faiss-cpu
 rank_bm25 
