@@ -1,7 +1,8 @@
-langchain
-langchain_community
-langchain_groq
-langchain_huggingface
+langchain-core
+langchain-community
+langchain-groq
+langchain-huggingface
+langchain-text-splitters
 fastapi
 uvicorn
 python-dotenv
