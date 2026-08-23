@@ -27,4 +27,4 @@ ENV HOST=0.0.0.0
 
 # Expose the port and run the application
 EXPOSE 7860
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "7860"]
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-7860}"]

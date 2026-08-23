@@ -16,26 +16,23 @@ from langchain_community.vectorstores import FAISS
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnablePassthrough
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 from langchain_huggingface import HuggingFaceEmbeddings
 from pydantic import BaseModel
 
 load_dotenv()
 
 EMBEDDING_MODEL = "sentence-transformers/multi-qa-MiniLM-L6-cos-v1"
-LLM_MODEL = "gemini-1.5-flash"
+LLM_MODEL = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
 HACKATHON_API_KEY = os.getenv("HACKATHON_API_KEY")
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 MAX_CHUNKS_TO_PROCESS = 3500
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 print("Loading AI models on startup...")
-llm = ChatGoogleGenerativeAI(
-    model=LLM_MODEL,
-    temperature=0,
-    google_api_key=GOOGLE_API_KEY,
-    convert_system_message_to_human=True,
-)
+if not GROQ_API_KEY:
+    raise RuntimeError("GROQ_API_KEY is required. Set it in Space secrets or .env")
+llm = ChatGroq(model=LLM_MODEL, temperature=0, groq_api_key=GROQ_API_KEY)
 embeddings = HuggingFaceEmbeddings(
     model_name=EMBEDDING_MODEL,
     model_kwargs={"device": "cpu"},
