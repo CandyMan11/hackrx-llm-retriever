@@ -164,7 +164,7 @@ async def process_documents_ui(request: HackathonRequest):
 app.include_router(router)
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health():
     # Lightweight probe — models load lazily on first /hackrx request, not on keep-alive pings.
     return {
