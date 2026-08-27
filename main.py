@@ -1,6 +1,8 @@
+import gc
 import os
 import tempfile
 import traceback
+from functools import lru_cache
 from pathlib import Path
 from typing import List
 
@@ -26,18 +28,26 @@ EMBEDDING_MODEL = "sentence-transformers/multi-qa-MiniLM-L6-cos-v1"
 LLM_MODEL = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
 HACKATHON_API_KEY = os.getenv("HACKATHON_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-MAX_CHUNKS_TO_PROCESS = 3500
+# Render free tier is 512MB RAM — cap chunks to avoid OOM during FAISS build.
+MAX_CHUNKS_TO_PROCESS = int(os.getenv("MAX_CHUNKS_TO_PROCESS", "800"))
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-print("Loading AI models on startup...")
-if not GROQ_API_KEY:
-    raise RuntimeError("GROQ_API_KEY is required. Set it in Space secrets or .env")
-llm = ChatGroq(model=LLM_MODEL, temperature=0, groq_api_key=GROQ_API_KEY)
-embeddings = HuggingFaceEmbeddings(
-    model_name=EMBEDDING_MODEL,
-    model_kwargs={"device": "cpu"},
-)
-print("AI models loaded successfully.")
+
+@lru_cache(maxsize=1)
+def get_llm() -> ChatGroq:
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY is required. Set it in Render env or .env")
+    print("Loading Groq LLM...")
+    return ChatGroq(model=LLM_MODEL, temperature=0, groq_api_key=GROQ_API_KEY)
+
+
+@lru_cache(maxsize=1)
+def get_embeddings() -> HuggingFaceEmbeddings:
+    print("Loading embedding model (lazy)...")
+    return HuggingFaceEmbeddings(
+        model_name=EMBEDDING_MODEL,
+        model_kwargs={"device": "cpu"},
+    )
 
 security_scheme = HTTPBearer()
 
@@ -99,17 +109,22 @@ def run_policy_qa(document_url: str, questions: List[str]) -> List[str]:
             )
             chunks = chunks[:MAX_CHUNKS_TO_PROCESS]
 
-        vectorstore = FAISS.from_documents(chunks, embeddings)
-        retriever = vectorstore.as_retriever(search_kwargs={"k": 7})
+        embedder = get_embeddings()
+        vectorstore = FAISS.from_documents(chunks, embedder)
+        retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
 
         rag_chain = (
             {"context": retriever | format_docs, "question": RunnablePassthrough()}
             | qa_prompt
-            | llm
+            | get_llm()
             | StrOutputParser()
         )
 
-        return rag_chain.batch(questions)
+        # Sequential inference uses less peak RAM than batch() on small Render instances.
+        answers = [rag_chain.invoke(q) for q in questions]
+        del vectorstore
+        gc.collect()
+        return answers
     finally:
         os.unlink(tmp_file_path)
 
@@ -151,7 +166,12 @@ app.include_router(router)
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    # Lightweight probe — models load lazily on first /hackrx request, not on keep-alive pings.
+    return {
+        "status": "ok",
+        "models_loaded": get_embeddings.cache_info().currsize > 0,
+        "max_chunks": MAX_CHUNKS_TO_PROCESS,
+    }
 
 
 @app.get("/")
