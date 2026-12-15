@@ -1,7 +1,7 @@
 """Per-document knowledge graph used beside FAISS.
 
-Extraction and retrieval are callable without FastAPI. The request path does
-not import this package yet.
+The live question path builds one graph per PDF and reuses it for every
+question on that document.
 """
 
 from graph.build import BuildResult, build_policy_graph

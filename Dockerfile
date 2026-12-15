@@ -23,6 +23,9 @@ RUN python download_models.py
 
 # Now, copy the rest of your application code
 COPY ./main.py /code/main.py
+COPY ./ingestion /code/ingestion
+COPY ./graph /code/graph
+COPY ./workflows /code/workflows
 COPY ./static /code/static
 
 # Set environment variables for Hugging Face Spaces

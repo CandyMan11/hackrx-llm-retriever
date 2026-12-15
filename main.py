@@ -12,15 +12,19 @@ from fastapi import Depends, FastAPI, HTTPException, Security, APIRouter
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyMuPDFLoader
 from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
 from langchain_groq import ChatGroq
 from langchain_huggingface import HuggingFaceEmbeddings
 from pydantic import BaseModel
+
+from graph.extract import completer_from_llm
+from ingestion.chunking import chunk_pages, document_id_from_bytes
+from workflows.policy_qa import PolicyDeps, answer_questions, load_policy_graph
+from workflows.state import ABSTAIN_ANSWER
 
 load_dotenv()
 
@@ -70,63 +74,117 @@ class HackathonResponse(BaseModel):
 app = FastAPI(title="PolicyPilot — HackRx 6.0 RAG API")
 router = APIRouter(prefix="/api/v1")
 
-qa_prompt_template = """You are a specialized AI assistant for processing insurance claims. Your function is to answer questions about an insurance policy based ONLY on the context provided.
+qa_prompt_template = f"""You are a specialized AI assistant for processing insurance claims. Your function is to answer questions about an insurance policy based ONLY on the context provided.
 **Instructions:**
 1. You MUST answer using ONLY the provided CONTEXT. Do not use external knowledge.
-2. If the information is not in the CONTEXT, you MUST respond with "Information not found in the provided document."
+2. If the information is not in the CONTEXT, you MUST respond with "{ABSTAIN_ANSWER}".
 3. Your response must be a direct and concise answer.
 **CONTEXT:**
-{context}
+{{context}}
 **QUESTION:**
-{question}
+{{question}}
 **Final Answer:**
 """
 qa_prompt = ChatPromptTemplate.from_template(qa_prompt_template)
 
 
-def format_docs(docs):
-    return "\n\n".join(doc.page_content for doc in docs)
-
-
 def run_policy_qa(document_url: str, questions: List[str]) -> List[str]:
     response = requests.get(document_url, timeout=60)
     response.raise_for_status()
+    pdf_bytes = response.content
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
-        tmp_file.write(response.content)
+        tmp_file.write(pdf_bytes)
         tmp_file_path = tmp_file.name
 
     try:
         loader = PyMuPDFLoader(tmp_file_path)
         documents = loader.load()
-        text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
-        chunks = text_splitter.split_documents(documents)
-
-        if len(chunks) > MAX_CHUNKS_TO_PROCESS:
-            print(
-                f"Warning: Document is very large ({len(chunks)} chunks). "
-                f"Capping to the first {MAX_CHUNKS_TO_PROCESS} chunks."
-            )
-            chunks = chunks[:MAX_CHUNKS_TO_PROCESS]
-
-        embedder = get_embeddings()
-        vectorstore = FAISS.from_documents(chunks, embedder)
-        retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
-
-        rag_chain = (
-            {"context": retriever | format_docs, "question": RunnablePassthrough()}
-            | qa_prompt
-            | get_llm()
-            | StrOutputParser()
+        pages = [_page_text(index, doc) for index, doc in enumerate(documents)]
+        records = chunk_pages(
+            pages,
+            document_id=document_id_from_bytes(pdf_bytes),
+            source=document_url,
         )
 
+        if len(records) > MAX_CHUNKS_TO_PROCESS:
+            print(
+                f"Warning: Document is very large ({len(records)} chunks). "
+                f"Capping to the first {MAX_CHUNKS_TO_PROCESS} chunks."
+            )
+            records = records[:MAX_CHUNKS_TO_PROCESS]
+
+        docs = [
+            Document(
+                page_content=record.text,
+                metadata={
+                    "chunk_id": record.chunk_id,
+                    "page_number": record.page_number,
+                    "source": record.source,
+                    "document_id": record.document_id,
+                },
+            )
+            for record in records
+        ]
+        embedder = get_embeddings()
+        vectorstore = FAISS.from_documents(docs, embedder)
+        retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
+
+        policy_graph, _graph_errors = load_policy_graph(records, completer_from_llm(get_llm()))
+        answer_chain = qa_prompt | get_llm() | StrOutputParser()
+
+        def vector_search(question: str):
+            found = retriever.invoke(question)[:5]
+            passages = []
+            for index, doc in enumerate(found):
+                metadata = doc.metadata or {}
+                passages.append(
+                    {
+                        "chunk_id": str(metadata.get("chunk_id") or f"vector:{index}"),
+                        "text": doc.page_content,
+                        "page_number": _as_int(metadata.get("page_number"), 0),
+                        "source": str(metadata.get("source") or document_url),
+                        "origin": "vector",
+                        "has_relation": False,
+                    }
+                )
+            return passages
+
+        def answer_question(question: str, context: str) -> str:
+            return answer_chain.invoke({"context": context, "question": question})
+
         # Sequential inference uses less peak RAM than batch() on small Render instances.
-        answers = [rag_chain.invoke(q) for q in questions]
+        # The policy graph is built once above and reused for every question.
+        answers = answer_questions(
+            questions,
+            PolicyDeps(
+                graph=policy_graph,
+                vector_search=vector_search,
+                answer_question=answer_question,
+            ),
+        )
         del vectorstore
+        del policy_graph
         gc.collect()
         return answers
     finally:
         os.unlink(tmp_file_path)
+
+
+def _page_text(index: int, doc) -> tuple[int, str]:
+    metadata = doc.metadata if isinstance(doc.metadata, dict) else {}
+    try:
+        page_index = int(metadata.get("page", index))
+    except (TypeError, ValueError):
+        page_index = index
+    return page_index, doc.page_content or ""
+
+
+def _as_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 @router.post("/hackrx/run", response_model=HackathonResponse)
