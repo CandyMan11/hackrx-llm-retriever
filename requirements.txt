@@ -10,4 +10,5 @@ pypdf
 pymupdf
 sentence-transformers
 faiss-cpu
+networkx
 requests
