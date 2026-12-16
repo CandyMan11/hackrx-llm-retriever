@@ -32,6 +32,26 @@ def entity(name: str, normalized: str, evidence: str, chunk_id: str, page: int) 
     )
 
 
+def collapse_key(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def relation_phrase(source, target, wording, evidence, chunk_id, page):
+    from graph.models import AcceptedRelation
+
+    return AcceptedRelation(
+        source=source,
+        source_normalized=source,
+        relation=wording,
+        target=target,
+        target_normalized=target,
+        evidence=evidence,
+        chunk_id=chunk_id,
+        page_number=page,
+        document_id=DOC,
+    )
+
+
 def relation(
     source: str,
     source_norm: str,
@@ -179,6 +199,141 @@ class RoutingTests(unittest.TestCase):
             suggest_retrieval_mode(sample_graph(), "What is the room rent limit?"),
             "vector",
         )
+
+    def test_longer_if_both_apply_is_hybrid_without_the_old_cue_list(self):
+        question = "Which waiting period is longer if both apply to a specified disease?"
+        self.assertTrue(question_needs_graph(question))
+        graph = sample_graph()
+        self.assertEqual(suggest_retrieval_mode(graph, question), "hybrid")
+        texts = " ".join(hit.text for hit in retrieve_related_chunks(graph, question))
+        self.assertIn("36 months", texts)
+        self.assertIn("excluded until", texts)
+
+
+class ConceptMatchTests(unittest.TestCase):
+    def test_parenthetical_abbreviation_matches_the_concept(self):
+        passage = chunk(
+            f"{DOC}:0",
+            2,
+            "Expenses for a pre-existing disease (PED) are excluded until 36 months.",
+        )
+        graph = PolicyGraph(DOC)
+        graph.add_chunk(passage)
+        graph.add_entity(
+            entity(
+                "pre-existing disease",
+                "pre-existing disease",
+                "pre-existing disease (PED)",
+                passage.chunk_id,
+                2,
+            )
+        )
+        matches = graph.match_entities("What does PED mean for this policy?")
+        self.assertEqual([match.name for match in matches], ["pre-existing disease"])
+        hits = retrieve_related_chunks(graph, "What does PED mean for this policy?")
+        self.assertIn("PED = pre-existing disease", hits[0].relations)
+        self.assertNotIn("same_as", " ".join(hits[0].relations))
+
+    def test_surface_variant_matches_without_a_synonym_list(self):
+        passage = chunk(
+            f"{DOC}:0",
+            1,
+            "A pre-existing disease is excluded until the waiting period ends.",
+        )
+        graph = PolicyGraph(DOC)
+        graph.add_chunk(passage)
+        graph.add_entity(
+            entity(
+                "pre-existing disease",
+                "pre-existing disease",
+                "pre-existing disease",
+                passage.chunk_id,
+                1,
+            )
+        )
+        matches = graph.match_entities("What applies to pre existing diseases?")
+        self.assertEqual([match.name for match in matches], ["pre-existing disease"])
+
+    def test_two_wordings_share_a_predicate_and_keep_both_sentences(self):
+        passage = chunk(
+            f"{DOC}:0",
+            3,
+            "Specified diseases are excluded until 36 months. They are not covered until 36 months.",
+        )
+        graph = PolicyGraph(DOC)
+        graph.add_chunk(passage)
+        graph.add_entity(entity("specified diseases", "specified diseases", "Specified diseases", passage.chunk_id, 3))
+        graph.add_entity(entity("cover", "cover", "not covered until 36 months", passage.chunk_id, 3))
+        self.assertTrue(
+            graph.add_relation(
+                relation_phrase(
+                    "specified diseases",
+                    "cover",
+                    "excluded until",
+                    "excluded until 36 months",
+                    passage.chunk_id,
+                    3,
+                )
+            )
+        )
+        self.assertTrue(
+            graph.add_relation(
+                relation_phrase(
+                    "specified diseases",
+                    "cover",
+                    "not covered until",
+                    "not covered until 36 months",
+                    passage.chunk_id,
+                    3,
+                )
+            )
+        )
+        edges = graph.policy_edges("specified diseases", "cover")
+        self.assertEqual({edge["predicate"] for edge in edges}, {"excluded_until"})
+        self.assertEqual(
+            {edge["evidence"] for edge in edges},
+            {"excluded until 36 months", "not covered until 36 months"},
+        )
+        self.assertEqual({edge["relation"] for edge in edges}, {"excluded until", "not covered until"})
+
+    def test_room_rent_does_not_match_waiting_period(self):
+        graph = sample_graph()
+        embedded: list[list[str]] = []
+
+        def embed(texts: list[str]) -> list[list[float]]:
+            embedded.append(list(texts))
+            vectors = {
+                "waiting period": [1.0, 0.0, 0.0],
+                "grace period": [0.55, 0.84, 0.0],
+                "what is the room rent limit?": [0.0, 0.05, 0.99],
+                "how long is the grace period?": [0.50, 0.86, 0.0],
+            }
+            return [vectors.get(collapse_key(text), [0.0, 0.0, 1.0]) for text in texts]
+
+        graph.cache_concept_embeddings(embed)
+        concept_calls = len(embedded)
+        room = graph.match_entities("What is the room rent limit?")
+        grace = graph.match_entities("How long is the grace period?")
+        self.assertEqual(len(embedded), concept_calls + 2)
+        self.assertNotIn("waiting period", [match.name for match in room])
+        self.assertEqual([match.name for match in grace], ["grace period"])
+        self.assertEqual(concept_calls, 1)
+
+    def test_alias_with_no_support_in_the_chunk_is_dropped(self):
+        passage = chunk(f"{DOC}:0", 1, "Joint replacement is excluded until 24 months.")
+        graph = PolicyGraph(DOC)
+        graph.add_chunk(passage)
+        graph.add_entity(
+            entity(
+                "joint replacement",
+                "joint replacement",
+                "Joint replacement",
+                passage.chunk_id,
+                1,
+            )
+        )
+        self.assertFalse(graph.add_alias("joint replacement", "knee surgery"))
+        self.assertEqual(graph.match_entities("Is knee surgery covered?"), [])
 
 
 if __name__ == "__main__":

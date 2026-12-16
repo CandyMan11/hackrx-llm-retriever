@@ -16,13 +16,14 @@ _PROMPT = """You extract entities and relationships that are explicitly written 
 
 Rules:
 - Use only the excerpts. Do not add knowledge from outside them.
-- Copy name and evidence strings from the excerpt. Do not paraphrase them.
+- Copy name, alias, and evidence strings from the excerpt. Do not paraphrase them.
+- aliases are other names written in that same excerpt for the same thing, such as a parenthetical abbreviation. Do not invent synonyms.
 - evidence must be a contiguous passage from that same excerpt.
 - If an excerpt states nothing worth linking, return empty lists for it.
 - Respond with one JSON object and no markdown.
 
 Schema:
-{{"extractions":[{{"chunk_id":"...","entities":[{{"name":"...","type":"...","evidence":"..."}}],"relationships":[{{"source":"...","relation":"...","target":"...","evidence":"..."}}]}}]}}
+{{"extractions":[{{"chunk_id":"...","entities":[{{"name":"...","type":"...","evidence":"...","aliases":["..."]}}],"relationships":[{{"source":"...","relation":"...","target":"...","evidence":"..."}}]}}]}}
 
 EXCERPTS:
 {excerpts}
@@ -234,6 +235,11 @@ def _entity_from_raw(chunk: ChunkRecord, raw: dict) -> AcceptedEntity | None:
     if not span_in_text(name, chunk.text) or not span_in_text(evidence, chunk.text):
         return None
     entity_type = collapse(str(raw.get("type", "")))[:40] or "unspecified"
+    aliases = []
+    for raw_alias in raw.get("aliases") or []:
+        alias = collapse(str(raw_alias))
+        if span_in_text(alias, chunk.text):
+            aliases.append(alias)
     return AcceptedEntity(
         name=name,
         normalized=normalized,
@@ -242,6 +248,7 @@ def _entity_from_raw(chunk: ChunkRecord, raw: dict) -> AcceptedEntity | None:
         chunk_id=chunk.chunk_id,
         page_number=chunk.page_number,
         document_id=chunk.document_id,
+        aliases=tuple(aliases),
     )
 
 

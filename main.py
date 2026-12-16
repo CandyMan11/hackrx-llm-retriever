@@ -1,7 +1,5 @@
 import asyncio
-import gc
 import os
-import tempfile
 import traceback
 from functools import lru_cache
 from pathlib import Path
@@ -13,7 +11,6 @@ from fastapi import Depends, FastAPI, HTTPException, Security, APIRouter
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from langchain_community.document_loaders import PyMuPDFLoader
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
@@ -23,15 +20,19 @@ from langchain_huggingface import HuggingFaceEmbeddings
 from pydantic import BaseModel
 
 from graph.extract import completer_from_llm
-from graph.retrieve import question_needs_graph
-from ingestion.chunking import chunk_pages, document_id_from_bytes
-from workflows.policy_qa import PolicyDeps, answer_questions, load_policy_graph
+from workflows.document_cache import get_document_cache
+from workflows.policy_session import (
+    answer_from_session,
+    ensure_graph_for_questions,
+    load_or_index_document,
+)
 from workflows.state import ABSTAIN_ANSWER
 
 load_dotenv()
 
 EMBEDDING_MODEL = "sentence-transformers/multi-qa-MiniLM-L6-cos-v1"
 LLM_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+EXTRACT_LLM_MODEL = "llama-3.1-8b-instant"
 HACKATHON_API_KEY = os.getenv("HACKATHON_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 # Render free tier is 512MB RAM — cap chunks to avoid OOM during FAISS build.
@@ -43,7 +44,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 def get_llm() -> ChatGroq:
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is required. Set it in Render env or .env")
-    print("Loading Groq LLM...")
+    print("Loading Groq answer model...")
     # gpt-oss spends the token budget on hidden reasoning and leaves content empty
     # unless reasoning effort is set and max_tokens leaves room for the answer.
     return ChatGroq(
@@ -51,6 +52,21 @@ def get_llm() -> ChatGroq:
         temperature=0,
         max_tokens=1024,
         reasoning_effort="low",
+        timeout=40,
+        max_retries=1,
+        groq_api_key=GROQ_API_KEY,
+    )
+
+
+@lru_cache(maxsize=1)
+def get_extract_llm() -> ChatGroq:
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY is required. Set it in Render env or .env")
+    print("Loading Groq extraction model...")
+    return ChatGroq(
+        model=EXTRACT_LLM_MODEL,
+        temperature=0,
+        max_tokens=1200,
         timeout=40,
         max_retries=1,
         groq_api_key=GROQ_API_KEY,
@@ -88,150 +104,63 @@ router = APIRouter(prefix="/api/v1")
 
 qa_prompt_template = f"""You are a specialized AI assistant for processing insurance claims. Your function is to answer questions about an insurance policy based ONLY on the context provided.
 **Instructions:**
-1. You MUST answer using ONLY the provided CONTEXT. Do not use external knowledge.
-2. If the context states the fact, answer with it. A waiting period may be written as an exclusion that lasts until a stated duration expires. Report that duration when it answers the question.
-3. If the context does not state the fact, you MUST respond with "{ABSTAIN_ANSWER}".
-4. Your response must be a direct and concise answer.
+- Use only the CONTEXT. Do not use outside knowledge.
+- If the CONTEXT has a RELATIONS block, name each linked clause, quote the durations or conditions from the passages, and then state which one applies.
+- If there is no RELATIONS block, give a direct answer in the words of the passages.
+- If the CONTEXT does not support an answer, respond with exactly: {ABSTAIN_ANSWER}
 **CONTEXT:**
 {{context}}
 **QUESTION:**
 {{question}}
-**Final Answer:**
 """
 qa_prompt = ChatPromptTemplate.from_template(qa_prompt_template)
 
 
 def run_policy_qa(document_url: str, questions: List[str]) -> List[str]:
-    response = requests.get(document_url, timeout=60)
-    response.raise_for_status()
-    pdf_bytes = response.content
+    cache = get_document_cache()
+    document_id = cache.document_id_for_url(document_url)
+    cached_entry = cache.get(document_id) if document_id else None
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
-        tmp_file.write(pdf_bytes)
-        tmp_file_path = tmp_file.name
+    pdf_bytes: bytes | None = None
+    if cached_entry is None:
+        print("Downloading policy PDF...", flush=True)
+        response = requests.get(document_url, timeout=60)
+        response.raise_for_status()
+        pdf_bytes = response.content
+    else:
+        print(f"Skipping download for cached document {cached_entry.document_id}.", flush=True)
 
-    try:
-        loader = PyMuPDFLoader(tmp_file_path)
-        documents = loader.load()
-        pages = [_page_text(index, doc) for index, doc in enumerate(documents)]
-        records = chunk_pages(
-            pages,
-            document_id=document_id_from_bytes(pdf_bytes),
-            source=document_url,
-        )
+    embedder = get_embeddings()
 
-        if len(records) > MAX_CHUNKS_TO_PROCESS:
-            print(
-                f"Warning: Document is very large ({len(records)} chunks). "
-                f"Capping to the first {MAX_CHUNKS_TO_PROCESS} chunks."
-            )
-            records = records[:MAX_CHUNKS_TO_PROCESS]
+    def embed_documents(docs: list[Document]) -> FAISS:
+        return FAISS.from_documents(docs, embedder)
 
-        docs = [
-            Document(
-                page_content=record.text,
-                metadata={
-                    "chunk_id": record.chunk_id,
-                    "page_number": record.page_number,
-                    "source": record.source,
-                    "document_id": record.document_id,
-                },
-            )
-            for record in records
-        ]
-        print(f"Indexed {len(records)} chunks. Building the vector index.")
-        embedder = get_embeddings()
-        vectorstore = FAISS.from_documents(docs, embedder)
-        retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
+    entry = load_or_index_document(
+        document_url,
+        pdf_bytes,
+        max_chunks=MAX_CHUNKS_TO_PROCESS,
+        embed_documents=embed_documents,
+    )
+    def embed_texts(texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        return embedder.embed_documents(texts)
 
-        if any(question_needs_graph(question) for question in questions):
-            graph_records = _records_for_graph(records, retriever, questions)
-            print(
-                f"Building the document graph from {len(graph_records)} retrieved chunk(s) "
-                f"of {len(records)}."
-            )
-            policy_graph, _graph_errors = load_policy_graph(
-                graph_records,
-                completer_from_llm(get_llm()),
-                concurrency=2,
-            )
-        else:
-            print("Answering from the vector index. These questions do not need the graph.")
-            policy_graph = None
-        answer_chain = qa_prompt | get_llm() | StrOutputParser()
+    ensure_graph_for_questions(
+        entry,
+        questions,
+        completer_from_llm(get_extract_llm()),
+        extraction_concurrency=2,
+        embed_texts=embed_texts,
+    )
 
-        def vector_search(question: str):
-            found = retriever.invoke(question)[:5]
-            passages = []
-            for index, doc in enumerate(found):
-                metadata = doc.metadata or {}
-                passages.append(
-                    {
-                        "chunk_id": str(metadata.get("chunk_id") or f"vector:{index}"),
-                        "text": doc.page_content,
-                        "page_number": _as_int(metadata.get("page_number"), 0),
-                        "source": str(metadata.get("source") or document_url),
-                        "origin": "vector",
-                        "has_relation": False,
-                    }
-                )
-            return passages
+    answer_chain = qa_prompt | get_llm() | StrOutputParser()
 
-        def answer_question(question: str, context: str) -> str:
-            return answer_chain.invoke({"context": context, "question": question})
+    def answer_question(question: str, context: str) -> str:
+        return answer_chain.invoke({"context": context, "question": question})
 
-        # Sequential inference uses less peak RAM than batch() on small Render instances.
-        # The policy graph is built once above and reused for every question.
-        print(f"Answering {len(questions)} question(s).")
-        answers = answer_questions(
-            questions,
-            PolicyDeps(
-                graph=policy_graph,
-                vector_search=vector_search,
-                answer_question=answer_question,
-            ),
-        )
-        del vectorstore
-        del policy_graph
-        gc.collect()
-        return answers
-    finally:
-        os.unlink(tmp_file_path)
-
-
-def _records_for_graph(records, retriever, questions: List[str]):
-    """Keep one graph for the request, limited to chunks the questions already retrieved."""
-    by_id = {record.chunk_id: record for record in records}
-    selected = []
-    seen: set[str] = set()
-    for question in questions:
-        for doc in retriever.invoke(question)[:5]:
-            metadata = doc.metadata or {}
-            chunk_id = str(metadata.get("chunk_id") or "")
-            record = by_id.get(chunk_id)
-            if record is None or chunk_id in seen:
-                continue
-            seen.add(chunk_id)
-            selected.append(record)
-    if selected:
-        return selected
-    return records[:6]
-
-
-def _page_text(index: int, doc) -> tuple[int, str]:
-    metadata = doc.metadata if isinstance(doc.metadata, dict) else {}
-    try:
-        page_index = int(metadata.get("page", index))
-    except (TypeError, ValueError):
-        page_index = index
-    return page_index, doc.page_content or ""
-
-
-def _as_int(value, default: int) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
+    print(f"Answering {len(questions)} question(s).", flush=True)
+    return answer_from_session(entry, questions, document_url, answer_question)
 
 
 @router.post("/hackrx/run", response_model=HackathonResponse)
@@ -285,10 +214,12 @@ app.include_router(router)
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():
     # Lightweight probe — models load lazily on first /hackrx request, not on keep-alive pings.
+    cached_docs = get_document_cache().cached_document_count()
     return {
         "status": "ok",
         "models_loaded": get_embeddings.cache_info().currsize > 0,
         "max_chunks": MAX_CHUNKS_TO_PROCESS,
+        "cached_documents": cached_docs,
     }
 
 

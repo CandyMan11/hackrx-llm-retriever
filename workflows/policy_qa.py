@@ -86,7 +86,7 @@ def compile_policy_workflow(deps: PolicyDeps):
     def retrieve_graph(state: QAState) -> dict:
         if deps.graph is None or state.get("retrieval_mode") != "hybrid":
             return {"graph_passages": []}
-        related = retrieve_related_chunks(deps.graph, state["question"])
+        related = retrieve_related_chunks(deps.graph, state["question"], hops=2)
         return {"graph_passages": [_graph_passage(item) for item in related]}
 
     def aggregate(state: QAState) -> dict:
@@ -140,8 +140,27 @@ def compile_policy_workflow(deps: PolicyDeps):
 
 
 def format_passages(passages: Sequence[Passage]) -> str:
+    graph_sorted = sorted(
+        (passage for passage in passages if passage.get("origin") == "graph"),
+        key=lambda passage: (passage.get("hop", 0), passage["page_number"], passage["chunk_id"]),
+    )
+    vector_sorted = sorted(
+        (passage for passage in passages if passage.get("origin") != "graph"),
+        key=lambda passage: (passage["page_number"], passage["chunk_id"]),
+    )
+    ordered = [*graph_sorted, *vector_sorted]
+    relations: list[str] = []
+    seen: set[str] = set()
+    for passage in graph_sorted:
+        for relation in passage.get("relations") or ():
+            if relation in seen:
+                continue
+            seen.add(relation)
+            relations.append(relation)
     blocks: list[str] = []
-    for passage in passages:
+    if relations:
+        blocks.append("RELATIONS:\n" + "\n".join(relations))
+    for passage in ordered:
         header = (
             f"[page {passage['page_number']} | {passage['source']} | {passage['chunk_id']}]"
         )
@@ -150,7 +169,10 @@ def format_passages(passages: Sequence[Passage]) -> str:
 
 
 def _merge_passages(graph_passages: list[Passage], vector_passages: list[Passage]) -> list[Passage]:
-    ranked_graph = sorted(graph_passages, key=lambda passage: 0 if passage["has_relation"] else 1)
+    ranked_graph = sorted(
+        graph_passages,
+        key=lambda passage: (passage.get("hop", 0), 0 if passage["has_relation"] else 1),
+    )
     merged: list[Passage] = []
     seen: set[str] = set()
     for passage in [*ranked_graph, *vector_passages]:
@@ -170,6 +192,8 @@ def _vector_passage(passage: Passage) -> Passage:
         "source": passage["source"],
         "origin": "vector",
         "has_relation": False,
+        "relations": (),
+        "hop": 99,
     }
 
 
@@ -181,4 +205,6 @@ def _graph_passage(chunk: RetrievedChunk) -> Passage:
         "source": chunk.source,
         "origin": "graph",
         "has_relation": bool(chunk.relations),
+        "relations": tuple(chunk.relations),
+        "hop": chunk.hop,
     }

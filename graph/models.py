@@ -12,6 +12,7 @@ class AcceptedEntity:
     chunk_id: str
     page_number: int
     document_id: str
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

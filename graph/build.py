@@ -54,6 +54,7 @@ def build_policy_graph(
         extracted_wave = _extract_wave(wave, complete, concurrency)
         if _absorb_wave(graph, extracted_wave, errors):
             break
+    graph.link_section_references()
     return BuildResult(graph=graph, errors=errors)
 
 
@@ -100,7 +101,7 @@ def _stops_extraction(error: str) -> bool:
         "invalid api key" in lowered
         or "invalid_api_key" in lowered
         or "model_not_found" in lowered
-        or         "does not exist or you do not have access" in lowered
+        or "does not exist or you do not have access" in lowered
         or "rate limit" in lowered
         or "rate_limit" in lowered
     )

@@ -5,10 +5,11 @@ from dataclasses import dataclass
 
 from graph.store import PolicyGraph
 
-_RELATIONAL_CUES = re.compile(
-    r"\b(between|both|except|exclusion|exclusions|excluded|excluding|"
-    r"compared|compare|comparison|difference|different|relate|related|"
-    r"relation|relationship|versus|vs)\b",
+_DEPENDS = re.compile(
+    r"\b(longer|shorter|both|apply|applies|applied|if|which|excluded|exclusion|"
+    r"exclusions|excluding|except|between|difference|different|compare|compared|"
+    r"comparison|versus|vs|relate|related|relation|relationship|until|depend|"
+    r"depends|depending)\b",
     re.IGNORECASE,
 )
 
@@ -26,21 +27,20 @@ class RetrievedChunk:
 
 
 def question_needs_graph(question: str) -> bool:
-    """True when the wording asks for a comparison or exclusion, before any extraction."""
-    return _RELATIONAL_CUES.search(question) is not None
+    """True when the question asks how one fact depends on another, before extraction."""
+    return _DEPENDS.search(question) is not None
 
 
 def suggest_retrieval_mode(graph: PolicyGraph, question: str) -> str:
     """Choose vector or hybrid without an extra model call.
 
-    A single named concept stays on FAISS. Graph traversal is reserved for a
-    question that names two or more extracted entities, or that asks how a
-    concept relates to something else.
+    Two matched concepts use the graph. One concept uses it when the question
+    asks how that concept depends on something else, without a fixed cue list.
     """
     matches = graph.match_entities(question)
     if len(matches) >= 2:
         return "hybrid"
-    if len(matches) == 1 and _RELATIONAL_CUES.search(question):
+    if len(matches) == 1 and question_needs_graph(question):
         return "hybrid"
     return "vector"
 
@@ -49,13 +49,11 @@ def retrieve_related_chunks(
     graph: PolicyGraph,
     question: str,
     *,
-    hops: int = 1,
+    hops: int = 2,
 ) -> list[RetrievedChunk]:
-    """Return source chunks for entities named in the question and their neighbors.
+    """Return source chunks for matched concepts and policy neighbors up to two hops.
 
-    Hop 0 chunks mention a matched entity. Hop 1 chunks mention a directly
-    connected entity or contain the relationship's evidence. Traversal stays
-    inside this document because the graph itself is document-scoped.
+    Identity links are not walked. Relation labels keep the PDF's wording.
     """
     if hops < 0:
         raise ValueError("hops must be >= 0")
@@ -111,6 +109,8 @@ def retrieve_related_chunks(
         hop = max(distances[source_id], distances[target_id])
         if hop > hops:
             continue
+        if record.get("kind") == "same_as" or record.get("predicate") == "same_as":
+            continue
         label = (
             f"{graph.node(source_id)['name']} -> {record['relation']} -> "
             f"{graph.node(target_id)['name']}"
@@ -122,6 +122,15 @@ def retrieve_related_chunks(
                 involved.add(mention["chunk_id"])
         for chunk_id in involved:
             include(chunk_id, hop, seed_ids)
+            if chunk_id in chunk_hop:
+                chunk_relations.setdefault(chunk_id, set()).add(label)
+
+    for match in matches:
+        if not match.via_alias:
+            continue
+        label = f"{match.matched_text} = {match.name}"
+        for mention in graph.node(match.node_id)["mentions"]:
+            chunk_id = mention["chunk_id"]
             if chunk_id in chunk_hop:
                 chunk_relations.setdefault(chunk_id, set()).add(label)
 
