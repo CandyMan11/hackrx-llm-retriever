@@ -3,7 +3,7 @@ import unittest
 
 from ingestion.chunking import ChunkRecord, chunk_pages, document_id_from_bytes
 from graph.build import build_policy_graph
-from graph.extract import message_text
+from graph.extract import _retry_after_seconds, message_text
 
 
 SOURCE = "https://example.test/policy.pdf"
@@ -107,6 +107,27 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(built.graph.get_chunk(passage.chunk_id).text, passage.text)
         self.assertEqual(len(built.errors), 1)
 
+    def test_chunk_id_with_a_page_label_still_matches(self):
+        passage = chunk(f"{DOC}:27", 6, "The waiting period is 36 months from inception.")
+        payload = {
+            "extractions": [
+                {
+                    "chunk_id": f"{DOC}:27 page=6",
+                    "entities": [
+                        {
+                            "name": "waiting period",
+                            "type": "condition",
+                            "evidence": "waiting period is 36 months",
+                        }
+                    ],
+                    "relationships": [],
+                }
+            ]
+        }
+        built = build_policy_graph([passage], lambda _prompt: json.dumps(payload))
+        self.assertEqual(built.graph.entity_names(), ["waiting period"])
+        self.assertEqual(built.errors, [])
+
     def test_a_failed_batch_does_not_discard_an_earlier_batch(self):
         first = chunk(f"{DOC}:0", 1, "The waiting period is 36 months from inception.")
         second = chunk(f"{DOC}:1", 2, "MARKER second chunk about room rent of one percent.")
@@ -151,6 +172,22 @@ class ExtractionTests(unittest.TestCase):
         build_policy_graph(passages, complete, batch_size=2)
         self.assertEqual(calls["count"], 2)
 
+    def test_groq_auth_failure_stops_later_batches(self):
+        calls = {"count": 0}
+
+        def complete(prompt: str) -> str:
+            calls["count"] += 1
+            raise RuntimeError("Error code: 401 - {'error': {'message': 'Invalid API Key', 'code': 'invalid_api_key'}}")
+
+        passages = [
+            chunk(f"{DOC}:{index}", 1, f"Clause {index} states a deductible of {index}00 rupees.")
+            for index in range(2)
+        ]
+        built = build_policy_graph(passages, complete, batch_size=1)
+        self.assertEqual(calls["count"], 1)
+        self.assertTrue(any("stopped graph extraction" in error for error in built.errors))
+        self.assertEqual(built.graph.entity_count, 0)
+
     def test_mixed_documents_are_rejected_before_extraction(self):
         def complete(_prompt: str) -> str:
             raise AssertionError("extraction should not run for mixed documents")
@@ -163,6 +200,32 @@ class ExtractionTests(unittest.TestCase):
                 ],
                 complete,
             )
+
+    def test_rate_limit_retry_uses_the_stated_wait(self):
+        exc = RuntimeError(
+            "Error code: 429 - Rate limit reached. Please try again in 2.5s."
+        )
+        self.assertEqual(_retry_after_seconds(exc), 3.0)
+        daily = RuntimeError(
+            "Error code: 429 - Rate limit reached on tokens per day. Please try again in 14m14.9s."
+        )
+        self.assertIsNone(_retry_after_seconds(daily))
+        self.assertIsNone(_retry_after_seconds(RuntimeError("invalid api key")))
+
+    def test_rate_limit_stops_later_batches(self):
+        calls = {"count": 0}
+
+        def complete(_prompt: str) -> str:
+            calls["count"] += 1
+            raise RuntimeError("Error code: 429 - rate limit reached on tokens per day")
+
+        passages = [
+            chunk(f"{DOC}:{index}", 1, f"Clause {index} states a deductible of {index}00 rupees.")
+            for index in range(2)
+        ]
+        built = build_policy_graph(passages, complete, batch_size=1)
+        self.assertEqual(calls["count"], 1)
+        self.assertTrue(any("stopped graph extraction" in error for error in built.errors))
 
     def test_message_text_reads_langchain_content_blocks(self):
         class Message:

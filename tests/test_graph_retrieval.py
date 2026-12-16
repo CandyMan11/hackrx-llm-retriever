@@ -2,7 +2,7 @@ import unittest
 
 from ingestion.chunking import ChunkRecord
 from graph.models import AcceptedEntity, AcceptedRelation
-from graph.retrieve import retrieve_related_chunks, suggest_retrieval_mode
+from graph.retrieve import question_needs_graph, retrieve_related_chunks, suggest_retrieval_mode
 from graph.store import PolicyGraph
 
 
@@ -154,6 +154,10 @@ class RoutingTests(unittest.TestCase):
             suggest_retrieval_mode(sample_graph(), "What is the waiting period?"),
             "vector",
         )
+        self.assertFalse(question_needs_graph("What is the waiting period for pre-existing diseases?"))
+
+    def test_relational_wording_asks_for_the_graph_before_extraction(self):
+        self.assertTrue(question_needs_graph("What is excluded for the waiting period?"))
 
     def test_two_entities_select_hybrid_retrieval(self):
         self.assertEqual(

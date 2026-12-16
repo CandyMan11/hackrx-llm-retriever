@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable, Sequence
 
 from ingestion.chunking import ChunkRecord
@@ -44,14 +45,59 @@ def message_text(result: object) -> str:
     return str(content)
 
 
-def completer_from_llm(llm: object) -> CompleteFn:
-    """Adapt a LangChain chat model to the plain completion function the extractor uses."""
+def completer_from_llm(llm: object, *, max_tokens: int = 1200) -> CompleteFn:
+    """Adapt a LangChain chat model to the plain completion function the extractor uses.
+
+    The token cap leaves room for the JSON without letting a batch run away.
+    """
+    target = llm
+    bind = getattr(llm, "bind", None)
+    if callable(bind):
+        try:
+            target = bind(max_tokens=max_tokens)
+        except Exception:
+            target = llm
 
     def complete(prompt: str) -> str:
-        invoke = getattr(llm, "invoke")
-        return message_text(invoke(prompt))
+        invoke = getattr(target, "invoke")
+        try:
+            return message_text(invoke(prompt))
+        except Exception as exc:
+            delay = _retry_after_seconds(exc)
+            if delay is None:
+                raise
+            time.sleep(delay)
+            return message_text(invoke(prompt))
 
     return complete
+
+
+def _retry_after_seconds(exc: Exception) -> float | None:
+    """Retry a short Groq 429 once. A multi-minute daily cap should fail immediately."""
+    text = str(exc)
+    lowered = text.lower()
+    if "429" not in lowered and "rate limit" not in lowered:
+        return None
+    if "tokens per day" in lowered or "tpd" in lowered:
+        return None
+    wait = _stated_wait_seconds(text)
+    if wait is None:
+        return 8.0
+    if wait > 30:
+        return None
+    return min(wait + 0.5, 20.0)
+
+
+def _stated_wait_seconds(text: str) -> float | None:
+    match = re.search(
+        r"try again in (?:(\d+)m)?(\d+(?:\.\d+)?)s",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    minutes = int(match.group(1) or 0)
+    return minutes * 60 + float(match.group(2))
 
 
 def extract_batch(chunks: Sequence[ChunkRecord], complete: CompleteFn) -> ExtractionResult:
@@ -80,7 +126,7 @@ def _prompt_for(chunks: Sequence[ChunkRecord]) -> str:
     for chunk in chunks:
         excerpt = chunk.text if len(chunk.text) <= 4000 else chunk.text[:4000]
         blocks.append(
-            f"[chunk_id={chunk.chunk_id} page={chunk.page_number}]\n{excerpt}"
+            f"chunk_id: {chunk.chunk_id}\npage: {chunk.page_number}\n{excerpt}"
         )
     return _PROMPT.format(excerpts="\n\n".join(blocks))
 
@@ -110,9 +156,7 @@ def _verify_payload(chunks: Sequence[ChunkRecord], payload: dict) -> ExtractionR
     relations: list[AcceptedRelation] = []
 
     for item in _raw_items(payload, chunks, errors):
-        chunk_id = item.get("chunk_id")
-        if chunk_id is None and len(chunks) == 1:
-            chunk_id = chunks[0].chunk_id
+        chunk_id = _resolve_chunk_id(item.get("chunk_id"), by_id, chunks)
         chunk = by_id.get(chunk_id)
         if chunk is None:
             errors.append(f"skipped extraction for unknown chunk_id {chunk_id!r}")
@@ -121,6 +165,21 @@ def _verify_payload(chunks: Sequence[ChunkRecord], payload: dict) -> ExtractionR
         entities.extend(accepted_entities)
         relations.extend(accepted_relations)
     return ExtractionResult(entities=entities, relations=relations, errors=errors)
+
+
+def _resolve_chunk_id(raw, by_id: dict, chunks: Sequence[ChunkRecord]):
+    """Accept the id even when the model copies the page label onto it."""
+    if raw is None and len(chunks) == 1:
+        return chunks[0].chunk_id
+    if not isinstance(raw, str):
+        return None
+    candidates = [raw.strip(), raw.strip().split()[0] if raw.strip() else ""]
+    if " page=" in raw:
+        candidates.append(raw.split(" page=")[0].strip())
+    for candidate in candidates:
+        if candidate in by_id:
+            return candidate
+    return None
 
 
 def _raw_items(payload: dict, chunks: Sequence[ChunkRecord], errors: list[str]) -> list[dict]:

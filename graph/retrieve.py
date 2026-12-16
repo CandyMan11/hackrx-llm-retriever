@@ -25,6 +25,11 @@ class RetrievedChunk:
     relations: tuple[str, ...]
 
 
+def question_needs_graph(question: str) -> bool:
+    """True when the wording asks for a comparison or exclusion, before any extraction."""
+    return _RELATIONAL_CUES.search(question) is not None
+
+
 def suggest_retrieval_mode(graph: PolicyGraph, question: str) -> str:
     """Choose vector or hybrid without an extra model call.
 

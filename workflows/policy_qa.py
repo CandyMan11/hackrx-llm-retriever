@@ -35,10 +35,12 @@ class PolicyDeps:
 def load_policy_graph(
     chunks: list[ChunkRecord],
     complete: CompleteFn,
+    *,
+    concurrency: int = 1,
 ) -> tuple[PolicyGraph | None, list[str]]:
     """Build one graph for the PDF. Extraction errors are recorded and do not raise."""
     try:
-        built = build_policy_graph(chunks, complete)
+        built = build_policy_graph(chunks, complete, concurrency=concurrency)
     except Exception as exc:
         message = f"graph build failed: {exc}"
         print(message)
