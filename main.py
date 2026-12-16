@@ -1,3 +1,4 @@
+import asyncio
 import gc
 import os
 import tempfile
@@ -22,6 +23,7 @@ from langchain_huggingface import HuggingFaceEmbeddings
 from pydantic import BaseModel
 
 from graph.extract import completer_from_llm
+from graph.retrieve import question_needs_graph
 from ingestion.chunking import chunk_pages, document_id_from_bytes
 from workflows.policy_qa import PolicyDeps, answer_questions, load_policy_graph
 from workflows.state import ABSTAIN_ANSWER
@@ -29,7 +31,7 @@ from workflows.state import ABSTAIN_ANSWER
 load_dotenv()
 
 EMBEDDING_MODEL = "sentence-transformers/multi-qa-MiniLM-L6-cos-v1"
-LLM_MODEL = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
+LLM_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 HACKATHON_API_KEY = os.getenv("HACKATHON_API_KEY")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 # Render free tier is 512MB RAM — cap chunks to avoid OOM during FAISS build.
@@ -42,7 +44,17 @@ def get_llm() -> ChatGroq:
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is required. Set it in Render env or .env")
     print("Loading Groq LLM...")
-    return ChatGroq(model=LLM_MODEL, temperature=0, groq_api_key=GROQ_API_KEY)
+    # gpt-oss spends the token budget on hidden reasoning and leaves content empty
+    # unless reasoning effort is set and max_tokens leaves room for the answer.
+    return ChatGroq(
+        model=LLM_MODEL,
+        temperature=0,
+        max_tokens=1024,
+        reasoning_effort="low",
+        timeout=40,
+        max_retries=1,
+        groq_api_key=GROQ_API_KEY,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -77,8 +89,9 @@ router = APIRouter(prefix="/api/v1")
 qa_prompt_template = f"""You are a specialized AI assistant for processing insurance claims. Your function is to answer questions about an insurance policy based ONLY on the context provided.
 **Instructions:**
 1. You MUST answer using ONLY the provided CONTEXT. Do not use external knowledge.
-2. If the information is not in the CONTEXT, you MUST respond with "{ABSTAIN_ANSWER}".
-3. Your response must be a direct and concise answer.
+2. If the context states the fact, answer with it. A waiting period may be written as an exclusion that lasts until a stated duration expires. Report that duration when it answers the question.
+3. If the context does not state the fact, you MUST respond with "{ABSTAIN_ANSWER}".
+4. Your response must be a direct and concise answer.
 **CONTEXT:**
 {{context}}
 **QUESTION:**
@@ -126,11 +139,25 @@ def run_policy_qa(document_url: str, questions: List[str]) -> List[str]:
             )
             for record in records
         ]
+        print(f"Indexed {len(records)} chunks. Building the vector index.")
         embedder = get_embeddings()
         vectorstore = FAISS.from_documents(docs, embedder)
         retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
 
-        policy_graph, _graph_errors = load_policy_graph(records, completer_from_llm(get_llm()))
+        if any(question_needs_graph(question) for question in questions):
+            graph_records = _records_for_graph(records, retriever, questions)
+            print(
+                f"Building the document graph from {len(graph_records)} retrieved chunk(s) "
+                f"of {len(records)}."
+            )
+            policy_graph, _graph_errors = load_policy_graph(
+                graph_records,
+                completer_from_llm(get_llm()),
+                concurrency=2,
+            )
+        else:
+            print("Answering from the vector index. These questions do not need the graph.")
+            policy_graph = None
         answer_chain = qa_prompt | get_llm() | StrOutputParser()
 
         def vector_search(question: str):
@@ -155,6 +182,7 @@ def run_policy_qa(document_url: str, questions: List[str]) -> List[str]:
 
         # Sequential inference uses less peak RAM than batch() on small Render instances.
         # The policy graph is built once above and reused for every question.
+        print(f"Answering {len(questions)} question(s).")
         answers = answer_questions(
             questions,
             PolicyDeps(
@@ -169,6 +197,25 @@ def run_policy_qa(document_url: str, questions: List[str]) -> List[str]:
         return answers
     finally:
         os.unlink(tmp_file_path)
+
+
+def _records_for_graph(records, retriever, questions: List[str]):
+    """Keep one graph for the request, limited to chunks the questions already retrieved."""
+    by_id = {record.chunk_id: record for record in records}
+    selected = []
+    seen: set[str] = set()
+    for question in questions:
+        for doc in retriever.invoke(question)[:5]:
+            metadata = doc.metadata or {}
+            chunk_id = str(metadata.get("chunk_id") or "")
+            record = by_id.get(chunk_id)
+            if record is None or chunk_id in seen:
+                continue
+            seen.add(chunk_id)
+            selected.append(record)
+    if selected:
+        return selected
+    return records[:6]
 
 
 def _page_text(index: int, doc) -> tuple[int, str]:
@@ -192,31 +239,44 @@ async def process_documents(
     request: HackathonRequest,
     authorized: bool = Depends(get_current_user),
 ):
-    try:
-        answers = run_policy_qa(request.documents, request.questions)
-        return HackathonResponse(answers=answers)
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        traceback.print_exc()
-        raise HTTPException(
-            status_code=500,
-            detail="An internal error occurred while processing the document.",
-        )
+    return await _answer_request(request)
 
 
 @router.post("/hackrx/ui-run", response_model=HackathonResponse)
 async def process_documents_ui(request: HackathonRequest):
     """Browser UI endpoint — same-origin demo without Bearer token."""
+    return await _answer_request(request)
+
+
+async def _answer_request(request: HackathonRequest) -> HackathonResponse:
     try:
-        answers = run_policy_qa(request.documents, request.questions)
+        # The pipeline is synchronous. Running it off the event loop keeps /health reachable.
+        answers = await asyncio.to_thread(run_policy_qa, request.documents, request.questions)
         return HackathonResponse(answers=answers)
-    except Exception as e:
-        print(f"An error occurred: {e}")
+    except Exception as exc:
+        print(f"An error occurred: {exc}")
         traceback.print_exc()
-        raise HTTPException(
-            status_code=500,
-            detail="An internal error occurred while processing the document.",
+        raise _public_http_error(exc)
+
+
+def _public_http_error(exc: Exception) -> HTTPException:
+    message = str(exc).lower()
+    if "invalid api key" in message or "invalid_api_key" in message:
+        detail = (
+            "Groq rejected the API key. Put a key that starts with gsk_ in .env, "
+            "then run: docker compose up -d --force-recreate"
         )
+        status = 502
+    elif "model_not_found" in message or "does not exist or you do not have access" in message:
+        detail = "Groq does not serve the configured model. Use GROQ_MODEL=openai/gpt-oss-20b."
+        status = 502
+    elif "rate limit" in message or "rate_limit" in message:
+        detail = "Groq rate limit reached while answering. Wait a few minutes and run the question again."
+        status = 502
+    else:
+        detail = "An internal error occurred while processing the document."
+        status = 500
+    return HTTPException(status_code=status, detail=detail)
 
 
 app.include_router(router)
