@@ -1,19 +1,25 @@
-# Git and VS Code
+# Secrets and local tooling
+.env
+.env.*
+!.env.example
+ngrok.exe
+
+# Git and editor
 .git
 .gitignore
-.vscode/
+.github
+.vscode
 
-# Virtual Environment
+# Local environments and caches
 venv/
 .venv/
-
-# Python cache
-__pycache__/
-
-# Generated/Downloaded assets not needed in the final image
+**/__pycache__/
+**/*.pyc
+hf_cache/
 faiss_index/
 embedding_model/
-hf_cache/
 
-# Documentation files
+# Not part of the running service
+tests/
+docs/
 *.md

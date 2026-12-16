@@ -44,7 +44,7 @@ Open **http://127.0.0.1:8000/** for the web UI.
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `GROQ_API_KEY` | Yes | [Groq console](https://console.groq.com/keys) |
-| `GROQ_MODEL` | No | Default: `llama-3.1-8b-instant` |
+| `GROQ_MODEL` | No | Default: `openai/gpt-oss-20b` |
 | `HACKATHON_API_KEY` | No | Bearer token for `/api/v1/hackrx/run` |
 
 ## API example

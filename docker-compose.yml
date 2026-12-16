@@ -1,0 +1,27 @@
+services:
+  api:
+    build: .
+    image: hackrx-llm-retriever:local
+    container_name: hackrx-retriever
+    ports:
+      - "7860:7860"
+    environment:
+      PORT: "7860"
+      GROQ_MODEL: openai/gpt-oss-20b
+      MAX_CHUNKS_TO_PROCESS: "800"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    env_file:
+      - path: .env
+        required: false
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen("http://127.0.0.1:7860/health")
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
