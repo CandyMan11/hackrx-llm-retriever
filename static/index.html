@@ -13,6 +13,7 @@
       --muted: #8b9298;
       --accent: #3d8bfd;
       --warn: #f59e0b;
+      --row: #10141c;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -21,7 +22,7 @@
       color: var(--text);
       min-height: 100vh;
     }
-    .wrap { max-width: 780px; margin: 0 auto; padding: 1.5rem 1.25rem 2rem; }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 1.5rem 1.25rem 2rem; }
     header h1 { font-size: 1.35rem; font-weight: 600; }
     header p { color: var(--muted); font-size: 0.88rem; margin-top: 0.35rem; line-height: 1.5; }
     .card {
@@ -78,13 +79,91 @@
     #status { margin-top: 1rem; font-size: 0.85rem; color: var(--warn); min-height: 1.2rem; }
     #results { margin-top: 1.25rem; display: flex; flex-direction: column; gap: 0.75rem; }
     .qa {
-      padding: 1rem;
+      padding: 1.1rem 1.15rem 1.2rem;
       border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--surface);
     }
-    .qa .q { font-size: 0.8rem; color: var(--accent); margin-bottom: 0.5rem; }
-    .qa .a { font-size: 0.92rem; line-height: 1.55; color: var(--text); white-space: pre-wrap; }
+    .qa .q {
+      font-size: 0.82rem;
+      color: var(--accent);
+      margin-bottom: 0.85rem;
+      line-height: 1.45;
+    }
+    .qa .a { font-size: 0.94rem; line-height: 1.6; color: var(--text); }
+    .qa .a > * + * { margin-top: 0.75rem; }
+    .qa .a h2, .qa .a h3 {
+      font-size: 0.98rem;
+      font-weight: 650;
+      color: #f3f5f7;
+    }
+    .qa .a p { margin: 0; }
+    .qa .a strong { font-weight: 650; color: #fff; }
+    .qa .a em { font-style: italic; }
+    .qa .a code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.86em;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.05rem 0.3rem;
+    }
+    .qa .a ul, .qa .a ol { padding-left: 1.2rem; }
+    .qa .a li + li { margin-top: 0.25rem; }
+    .qa .a blockquote {
+      border-left: 3px solid var(--accent);
+      background: var(--bg);
+      padding: 0.65rem 0.85rem;
+      color: #d5d8dc;
+      border-radius: 0 8px 8px 0;
+    }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+    .qa .a table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+    .qa .a th, .qa .a td {
+      text-align: left;
+      vertical-align: top;
+      padding: 0.65rem 0.75rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .qa .a th {
+      background: #1b2230;
+      color: #c9d4e5;
+      font-weight: 600;
+    }
+    .qa .a tbody tr:nth-child(even) td { background: var(--row); }
+    .qa .a tbody tr:last-child td { border-bottom: none; }
+    .qa .a td, .qa .a th { overflow-wrap: break-word; }
+    @media (max-width: 640px) {
+      .table-wrap { overflow: visible; border: none; }
+      .qa .a table, .qa .a thead, .qa .a tbody, .qa .a tr, .qa .a th, .qa .a td { display: block; width: 100%; }
+      .qa .a thead { display: none; }
+      .qa .a tbody tr {
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        margin-bottom: 0.6rem;
+        overflow: hidden;
+        background: var(--row);
+      }
+      .qa .a tbody tr:last-child { margin-bottom: 0; }
+      .qa .a td {
+        border-bottom: 1px solid var(--border);
+        background: transparent;
+      }
+      .qa .a tbody tr:last-child td { border-bottom: 1px solid var(--border); }
+      .qa .a td:last-child { border-bottom: none; }
+      .qa .a td::before {
+        content: attr(data-label);
+        display: block;
+        color: var(--muted);
+        font-size: 0.72rem;
+        font-weight: 600;
+        margin-bottom: 0.15rem;
+      }
+    }
   </style>
 </head>
 <body>
@@ -137,6 +216,124 @@
       status.textContent = "";
     });
 
+    function escapeHtml(value) {
+      return String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function inlineFormat(value) {
+      return escapeHtml(value)
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    }
+
+    function isTableSeparator(line) {
+      return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line);
+    }
+
+    function isTableRow(line) {
+      const trimmed = line.trim();
+      return trimmed.includes("|") && !isTableSeparator(trimmed);
+    }
+
+    function splitRow(line) {
+      let text = line.trim();
+      if (text.startsWith("|")) text = text.slice(1);
+      if (text.endsWith("|")) text = text.slice(0, -1);
+      return text.split("|").map((cell) => cell.trim());
+    }
+
+    function renderTable(header, rows) {
+      const head = header.map((cell) => `<th>${inlineFormat(cell)}</th>`).join("");
+      const body = rows.map((row) => {
+        const cells = header.map((label, index) => `<td data-label="${escapeHtml(label)}">${inlineFormat(row[index] || "")}</td>`).join("");
+        return `<tr>${cells}</tr>`;
+      }).join("");
+      return `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+    }
+
+    function renderAnswer(markdown) {
+      const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+      const html = [];
+      let index = 0;
+
+      while (index < lines.length) {
+        const line = lines[index];
+        const trimmed = line.trim();
+
+        if (!trimmed) {
+          index += 1;
+          continue;
+        }
+
+        if (isTableRow(trimmed) && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
+          const header = splitRow(trimmed);
+          index += 2;
+          const rows = [];
+          while (index < lines.length && isTableRow(lines[index].trim())) {
+            rows.push(splitRow(lines[index]));
+            index += 1;
+          }
+          html.push(renderTable(header, rows));
+          continue;
+        }
+
+        if (/^>\s?/.test(trimmed)) {
+          const quote = [];
+          while (index < lines.length && /^>\s?/.test(lines[index].trim())) {
+            quote.push(lines[index].trim().replace(/^>\s?/, ""));
+            index += 1;
+          }
+          html.push(`<blockquote>${inlineFormat(quote.join(" "))}</blockquote>`);
+          continue;
+        }
+
+        const heading = trimmed.match(/^(#{1,3})\s+(.+)$/);
+        if (heading) {
+          const tag = heading[1].length === 1 ? "h2" : "h3";
+          html.push(`<${tag}>${inlineFormat(heading[2])}</${tag}>`);
+          index += 1;
+          continue;
+        }
+
+        if (/^\*\*[^*].*\*\*$/.test(trimmed) && trimmed.indexOf("**", 2) === trimmed.length - 2) {
+          html.push(`<h3>${inlineFormat(trimmed.slice(2, -2))}</h3>`);
+          index += 1;
+          continue;
+        }
+
+        if (/^[-*]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed)) {
+          const ordered = /^\d+\.\s+/.test(trimmed);
+          const items = [];
+          while (index < lines.length) {
+            const item = lines[index].trim();
+            const match = ordered ? item.match(/^\d+\.\s+(.+)$/) : item.match(/^[-*]\s+(.+)$/);
+            if (!match) break;
+            items.push(`<li>${inlineFormat(match[1])}</li>`);
+            index += 1;
+          }
+          html.push(ordered ? `<ol>${items.join("")}</ol>` : `<ul>${items.join("")}</ul>`);
+          continue;
+        }
+
+        const paragraph = [trimmed];
+        index += 1;
+        while (index < lines.length) {
+          const next = lines[index].trim();
+          if (!next || isTableRow(next) || /^>\s?/.test(next) || /^#{1,3}\s+/.test(next) || /^[-*]\s+/.test(next) || /^\d+\.\s+/.test(next)) break;
+          paragraph.push(next);
+          index += 1;
+        }
+        html.push(`<p>${inlineFormat(paragraph.join(" "))}</p>`);
+      }
+
+      return html.join("") || `<p>${inlineFormat(markdown)}</p>`;
+    }
+
     runBtn.addEventListener("click", async () => {
       const doc = pdf.value.trim();
       const qs = questions.value.split("\n").map(q => q.trim()).filter(Boolean);
@@ -164,7 +361,7 @@
         data.answers.forEach((ans, i) => {
           const el = document.createElement("div");
           el.className = "qa";
-          el.innerHTML = `<div class="q">Q${i + 1}: ${qs[i]}</div><div class="a">${ans}</div>`;
+          el.innerHTML = `<div class="q">Q${i + 1}: ${escapeHtml(qs[i] || "")}</div><div class="a">${renderAnswer(ans)}</div>`;
           results.appendChild(el);
         });
       } catch (e) {

@@ -106,6 +106,7 @@ qa_prompt_template = f"""You are a specialized AI assistant for processing insur
 **Instructions:**
 - Use only the CONTEXT. Do not use outside knowledge.
 - If the CONTEXT has a RELATIONS block, name each linked clause, quote the durations or conditions from the passages, and then state which one applies.
+- If the question compares two or more clauses, periods, limits, or conditions, show that comparison as a markdown table with a header row, then state the conclusion in a short paragraph.
 - If there is no RELATIONS block, give a direct answer in the words of the passages.
 - If the CONTEXT does not support an answer, respond with exactly: {ABSTAIN_ANSWER}
 **CONTEXT:**
