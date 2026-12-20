@@ -13,5 +13,7 @@ services:
         sync: false
       - key: MAX_CHUNKS_TO_PROCESS
         value: "800"
-      - key: PORT
-        value: "7860"
+      - key: HF_HUB_OFFLINE
+        value: "1"
+      - key: TRANSFORMERS_OFFLINE
+        value: "1"
